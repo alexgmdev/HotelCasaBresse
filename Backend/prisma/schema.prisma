@@ -1,0 +1,437 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Enums ────────────────────────────────────────────────────────────────────
+
+enum ReservationStatus {
+  PENDING
+  CONFIRMED
+  CHECKED_IN
+  CHECKED_OUT
+  NO_SHOW
+  CANCELLED
+  PAID
+  FAILED
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+}
+
+enum PaymentProvider {
+  WOMPI
+  PSE
+  CARD
+  CASH
+}
+
+enum ContactRequestStatus {
+  NEW
+  READ
+  CLOSED
+}
+
+enum RoomType {
+  PRIVATE // Habitación privada
+  SHARED // Compartida / camarote
+  FAMILY // Familiar
+  SUITE // Suite
+}
+
+enum DiscountType {
+  PERCENTAGE // % sobre el subtotal
+  FIXED // Valor fijo en COP
+}
+
+// ─── RBAC ─────────────────────────────────────────────────────────────────────
+
+/// Permiso atómico del sistema.
+/// Clave sigue el patrón "recurso:acción" para guards de NestJS.
+model Permission {
+  id        String   @id @default(uuid())
+  key       String   @unique // "rooms:read", "reservations:cancel", etc.
+  label     String // Nombre legible para la UI
+  group     String // Agrupación: "Habitaciones", "Reservas", "Finanzas"
+  createdAt DateTime @default(now())
+
+  profiles StaffProfilePermission[]
+
+  @@index([group])
+}
+
+/// Perfil de staff creado por el superusuario.
+/// Los permisos definen completamente lo que puede hacer.
+model StaffProfile {
+  id          String   @id @default(uuid())
+  name        String // "Recepción", "Contador", etc.
+  description String?
+  isActive    Boolean  @default(true)
+  capabilityKeys String[] @default([])
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  permissions StaffProfilePermission[]
+  users       User[]
+}
+
+/// Pivot: permisos asignados a cada perfil.
+model StaffProfilePermission {
+  profileId    String
+  permissionId String
+
+  profile    StaffProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  permission Permission   @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([profileId, permissionId])
+}
+
+// ─── Users ────────────────────────────────────────────────────────────────────
+
+model User {
+  id             String    @id @default(uuid())
+  firstName      String
+  lastName       String
+  email          String    @unique
+  passwordHash   String
+  isSuperAdmin   Boolean   @default(false)
+  staffProfileId String? // null = turista sin acceso al dashboard
+  phone          String?
+  phonePrefix    String?
+  isActive       Boolean   @default(true)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  deletedAt      DateTime?
+
+  staffProfile      StaffProfile?      @relation(fields: [staffProfileId], references: [id], onDelete: SetNull)
+  reservationGroups ReservationGroup[] @relation("GroupCreatedBy")
+  reservations      Reservation[]      @relation("ReservationCreatedBy")
+
+  @@index([email])
+  @@index([staffProfileId])
+  @@index([deletedAt])
+}
+
+// ─── Rooms ────────────────────────────────────────────────────────────────────
+
+model Room {
+  id            String    @id @default(uuid())
+  name          String
+  slug          String    @unique
+  description   String
+  shortDesc     String?
+  roomType      RoomType  @default(PRIVATE)
+  basePriceCop  Decimal   @db.Decimal(10, 2) // Precio base por noche (sin IVA, sin desayuno)
+  extraGuestFee Decimal   @default(0) @db.Decimal(10, 2) // Suplemento por persona adicional
+  capacity      Int // Capacidad base (sin suplemento)
+  maxCapacity   Int // Capacidad máxima absoluta
+  beds          Int?
+  bathrooms     Int?
+  sizeM2        Int?
+  isActive      Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  deletedAt     DateTime?
+
+  images       RoomImage[]
+  availability Availability[]
+  reservations Reservation[]
+  ratePlans    RatePlan[]
+  offers       RoomOffer[]
+
+  @@index([slug])
+  @@index([isActive])
+  @@index([deletedAt])
+}
+
+model RoomImage {
+  id        String   @id @default(uuid())
+  roomId    String
+  url       String
+  alt       String?
+  sortOrder Int      @default(0)
+  isCover   Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  room Room @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@index([roomId])
+  @@index([isCover])
+}
+
+// ─── Rate Plans ───────────────────────────────────────────────────────────────
+
+/// Plan tarifario vinculado a una habitación.
+/// Puede haber múltiples planes activos por habitación.
+model RatePlan {
+  id                String   @id @default(uuid())
+  roomId            String
+  name              String // "Solo alojamiento", "Con desayuno"
+  includesBreakfast Boolean  @default(false)
+  breakfastPriceCop Decimal  @default(0) @db.Decimal(10, 2)
+  isRefundable      Boolean  @default(true)
+  cancellationHours Int? // Horas antes del checkIn para cancelar gratis
+  isActive          Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  room         Room          @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  reservations Reservation[]
+
+  @@index([roomId])
+  @@index([isActive])
+}
+
+// ─── Tax Config ───────────────────────────────────────────────────────────────
+
+/// Reglas de IVA por tipo de huésped.
+/// COLOMBIAN = 19%, FOREIGN = 0% (exento turista).
+model TaxConfig {
+  id        String   @id @default(uuid())
+  key       String   @unique // "IVA_CO", "IVA_FOREIGN"
+  label     String
+  rate      Decimal  @db.Decimal(5, 4) // 0.1900 para 19%
+  appliesTo String // "COLOMBIAN" | "FOREIGN" | "ALL"
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// ─── Offers & Coupons ─────────────────────────────────────────────────────────
+
+model Offer {
+  id            String       @id @default(uuid())
+  name          String
+  description   String?
+  discountType  DiscountType
+  discountValue Decimal      @db.Decimal(10, 2)
+  maxUses       Int? // null = ilimitado
+  usedCount     Int          @default(0)
+  validFrom     DateTime?
+  validUntil    DateTime?
+  isActive      Boolean      @default(true)
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  rooms        RoomOffer[]
+  reservations Reservation[]
+
+  @@index([isActive])
+  @@index([validFrom, validUntil])
+}
+
+/// Pivot: a qué habitaciones aplica la oferta.
+model RoomOffer {
+  roomId  String
+  offerId String
+
+  room  Room  @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  offer Offer @relation(fields: [offerId], references: [id], onDelete: Cascade)
+
+  @@id([roomId, offerId])
+}
+
+model Coupon {
+  id            String       @id @default(uuid())
+  code          String       @unique
+  description   String?
+  discountType  DiscountType
+  discountValue Decimal      @db.Decimal(10, 2)
+  maxUses       Int?
+  usedCount     Int          @default(0)
+  validFrom     DateTime?
+  validUntil    DateTime?
+  isActive      Boolean      @default(true)
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  reservations Reservation[]
+
+  @@index([code])
+  @@index([isActive])
+}
+
+// ─── Reservation Group ────────────────────────────────────────────────────────
+
+/// Agrupa múltiples reservas de un mismo checkout.
+/// El pago ocurre siempre a nivel de grupo.
+model ReservationGroup {
+  id              String  @id @default(uuid())
+  bookingRef      String  @unique // "BK-2026-0001" — referencia legible
+  createdByUserId String? // Staff que procesó la reserva
+
+  // Huésped principal del grupo
+  guestFirstName   String
+  guestLastName    String
+  guestEmail       String?
+  guestPhone       String?
+  guestPhonePrefix String?
+  nationality      String?
+  documentType     String?
+  documentNumber   String?
+
+  // Totales del grupo
+  totalCop       Decimal  @db.Decimal(10, 2)
+  currencyCode   String   @default("COP")
+  totalDisplayed Decimal? @db.Decimal(12, 2)
+  fxRate         Decimal? @db.Decimal(12, 6)
+  notes          String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  createdBy    User?         @relation("GroupCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  reservations Reservation[]
+  payments     Payment[]
+
+  @@index([bookingRef])
+  @@index([createdByUserId])
+  @@index([guestEmail])
+}
+
+// ─── Reservation ──────────────────────────────────────────────────────────────
+
+model Reservation {
+  id         String  @id @default(uuid())
+  groupId    String // Siempre pertenece a un grupo
+  roomId     String
+  ratePlanId String?
+  offerId    String?
+  couponId   String?
+
+  createdByUserId String? // Staff que creó esta línea de reserva
+
+  // Fechas
+  checkIn  DateTime
+  checkOut DateTime
+  nights   Int
+
+  // Ocupación desglosada
+  adults       Int // Personas ≥ 5 años
+  childrenFree Int @default(0) // Niños < 5 años (no se cobran)
+  childrenPaid Int @default(0) // Niños ≥ 5 años (tarifa adulto)
+  extraGuests  Int @default(0) // Personas que superan la capacidad base
+
+  // Desglose de precio por habitación
+  basePriceCop  Decimal @db.Decimal(10, 2) // basePriceCop * nights
+  breakfastCop  Decimal @default(0) @db.Decimal(10, 2) // desayuno * nights * personas
+  extraGuestCop Decimal @default(0) @db.Decimal(10, 2) // suplemento * nights * extraGuests
+  discountCop   Decimal @default(0) @db.Decimal(10, 2) // descuento total aplicado
+  subtotalCop   Decimal @db.Decimal(10, 2)
+  taxesCop      Decimal @default(0) @db.Decimal(10, 2)
+  totalCop      Decimal @db.Decimal(10, 2)
+  isTaxExempt   Boolean @default(false) // true si turista extranjero
+
+  status        ReservationStatus @default(PENDING)
+  paymentStatus PaymentStatus     @default(PENDING)
+
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  cancelledAt DateTime?
+
+  group     ReservationGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  room      Room             @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  ratePlan  RatePlan?        @relation(fields: [ratePlanId], references: [id], onDelete: SetNull)
+  offer     Offer?           @relation(fields: [offerId], references: [id], onDelete: SetNull)
+  coupon    Coupon?          @relation(fields: [couponId], references: [id], onDelete: SetNull)
+  createdBy User?            @relation("ReservationCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  @@index([groupId])
+  @@index([roomId])
+  @@index([status])
+  @@index([checkIn, checkOut])
+  @@index([createdByUserId])
+}
+
+// ─── Payments ────────────────────────────────────────────────────────────────
+
+/// El pago siempre es a nivel de grupo (una sola transacción).
+model Payment {
+  id              String          @id @default(uuid())
+  groupId         String
+  provider        PaymentProvider
+  providerRef     String?         @unique
+  amountCop       Decimal         @db.Decimal(10, 2)
+  currencyCode    String          @default("COP")
+  amountDisplayed Decimal?        @db.Decimal(12, 2)
+  status          PaymentStatus   @default(PENDING)
+  rawResponse     Json?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  group ReservationGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@index([groupId])
+  @@index([provider])
+  @@index([status])
+}
+
+// ─── Availability ─────────────────────────────────────────────────────────────
+
+model Availability {
+  id          String   @id @default(uuid())
+  roomId      String
+  date        DateTime
+  isAvailable Boolean  @default(true)
+  priceCop    Decimal? @db.Decimal(10, 2)
+  minNights   Int?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  room Room @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@unique([roomId, date])
+  @@index([date])
+  @@index([roomId, date])
+}
+
+// ─── Resto ────────────────────────────────────────────────────────────────────
+
+model ContactRequest {
+  id        String               @id @default(uuid())
+  fullName  String
+  email     String
+  phone     String?
+  subject   String?
+  message   String
+  status    ContactRequestStatus @default(NEW)
+  createdAt DateTime             @default(now())
+  updatedAt DateTime             @updatedAt
+
+  @@index([email])
+  @@index([status])
+}
+
+model GalleryImage {
+  id          String   @id @default(uuid())
+  title       String?
+  alt         String?
+  url         String
+  category    String?
+  isPublished Boolean  @default(true)
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([isPublished])
+  @@index([category])
+}
+
+model CurrencyRate {
+  id           String   @id @default(uuid())
+  baseCurrency String   @default("COP")
+  targetCode   String
+  rate         Decimal  @db.Decimal(16, 6)
+  fetchedAt    DateTime @default(now())
+
+  @@unique([baseCurrency, targetCode])
+  @@index([targetCode])
+}
